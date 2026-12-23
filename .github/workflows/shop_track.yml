@@ -20,6 +20,7 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: pip install -r requirements.txt
+      - run: python -m playwright install --with-deps chromium  # product pages need a real browser since Dec 2026
       - run: python shop_track.py
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
