@@ -29,8 +29,9 @@ import gallery
 import stores
 import twins
 from core import Config, brand_of, proxy_settings
-from fetch_product import _unescape, fetch_product
+from fetch_product import ProductUnavailable, _unescape, fetch_product
 from fetch_video import HEADERS
+from pdp_browser import BrowserPool
 from session import setup_logging
 
 log = logging.getLogger("tiktok-watch")
@@ -40,6 +41,7 @@ NICHES: dict = {}  # per-niche counters of the category scan
 CONCURRENCY = int(os.environ.get("SHOP_CONCURRENCY", "6"))
 MAX_PRODUCT_PAGES = int(os.environ.get("SHOP_MAX_PRODUCT_PAGES", "800"))
 PAGE_BUDGET_S = int(os.environ.get("SHOP_PAGE_BUDGET_S", "1200"))  # at most 20 minutes of product pages per run
+BROWSER_TABS = int(os.environ.get("SHOP_BROWSER_TABS", "8"))  # product pages open at once in headless Chromium
 
 PRODUCT_START = re.compile(r'\{"product_id":\s*"(\d{15,20})",\s*"title":\s*"')
 
@@ -240,14 +242,50 @@ async def read_pages(conn, proxies, todo: list[tuple[str, str]]) -> None:
         return
     gate = asyncio.Semaphore(CONCURRENCY)
     deadline = time.monotonic() + PAGE_BUDGET_S
+    # Since Dec 2026 a plain request often gets a security page instead of the product page; a
+    # headless browser gets through. Plain requests (with the browser's cookies) are still tried
+    # while they work, since they are much cheaper; once most of them fail, only every 20th
+    # product tries the plain way, to notice when it works again.
+    pool = BrowserPool(BROWSER_TABS)
+    await pool.start()
+    recent: list[bool] = []  # outcome of the last plain attempts
+    tick = 0
+
+    def plain_worth_it() -> bool:
+        nonlocal tick
+        tick += 1
+        if not pool.ok or len(recent) < 30:
+            return True
+        return sum(recent[-50:]) / len(recent[-50:]) >= 0.2 or tick % 20 == 0
 
     async def one(pid, url):
         async with gate:
             if time.monotonic() > deadline:
                 return pid, None  # out of time for today; picked up first tomorrow
             await asyncio.sleep(random.uniform(0.2, 0.8))
+            err: Exception | None = None
+            if plain_worth_it():
+                try:
+                    # without the dead proxy fallback when the browser can take over
+                    info = await asyncio.to_thread(fetch_product, url, pid, None if pool.ok else proxies,
+                                                   1 if pool.ok else 2, 20, pool.cookies)
+                    recent.append(True)
+                    STATS["product_pages_plain"] += 1
+                    return pid, info
+                except ProductUnavailable as e:
+                    if str(e).startswith("HTTP 4"):
+                        return pid, e  # the product is gone; a browser will not find it either
+                    recent.append(False)
+                    err = e
+                except Exception as e:
+                    recent.append(False)
+                    err = e
+            if not pool.ok:
+                return pid, err
             try:
-                return pid, await asyncio.to_thread(fetch_product, url, pid, proxies, 2, 20)
+                info = await pool.fetch(url, pid)
+                STATS["product_pages_browser"] += 1
+                return pid, info
             except Exception as e:
                 return pid, e
 
@@ -255,6 +293,13 @@ async def read_pages(conn, proxies, todo: list[tuple[str, str]]) -> None:
     # Create the tasks in list order (as_completed would shuffle bare coroutines through a set), so the
     # semaphore hands out slots in priority order: starred and fast sellers first, before the time budget runs out.
     tasks = [asyncio.create_task(one(pid, url)) for pid, url in todo]
+    try:
+        await _save_pages(conn, tasks)
+    finally:
+        await pool.close()
+
+
+async def _save_pages(conn, tasks) -> None:
     for fut in asyncio.as_completed(tasks):
         pid, info = await fut
         if info is None:
